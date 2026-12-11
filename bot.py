@@ -39,7 +39,7 @@ RECRUIT_EVERY = 180               # секунд между повторными
 MAPS = {"lsp": ("ЛСП", 6, 15), "svalka": ("Свалка", 10, 30)}          # название, мин, макс игроков
 ARROW_HOURS = {"weekday": (14, 23), "weekend": (12, 23)}              # когда разрешены стрелы (МСК, 23:00 включительно)
 SPLIT = {}                        # свои исключения [ДРГ, ЛЕС], например SPLIT[9] = [5, 4]
-POS = {"drg": "ДРГ", "les": "ЛЕС", "res": "Запас"}
+POS = {"drg": "ДРГ", "les": "ЛЕС", "all": "Состав", "res": "Запас"}
 HERE = Path(__file__).parent
 # На BotHost постоянные данные обычно размещаются в /app/data.
 # Локально используем папку рядом с bot.py; DATA_DIR позволяет задать путь вручную.
@@ -106,7 +106,13 @@ def groups(ms):
     return {p: [m for m in ms if m["pos"] == p] for p in POS}
 
 
+def is_svalka(c):
+    return c["map"] == "svalka"
+
+
 def has_free(c, g):
+    if is_svalka(c):
+        return len(g["all"]) < c["cnt"] or len(g["res"]) < c["reserve"]
     a, b = quotas(c["cnt"])
     return len(g["drg"]) < a or len(g["les"]) < b or len(g["res"]) < c["reserve"]
 
@@ -138,7 +144,8 @@ async def build(c):
     names = lambda p: [m["name"] for m in g[p]]
     png = await asyncio.to_thread(render_poster, dict(
         server=c["server"], time=c["time"], map=MAPS[c["map"]][0], sj=bool(c["sj"]), hill=bool(c["hill"]),
-        squad=SQUAD, count=c["cnt"], drg=names("drg"), les=names("les"), reserve=names("res"), credit=CREDIT))
+        squad=SQUAD, count=c["cnt"], drg=names("drg"), les=names("les"), all=names("all"),
+        reserve=names("res"), credit=CREDIT))
     fn = f"sostav_{c['id']}_{int(time.time())}.png"      # уникальное имя, чтобы Discord не показал кэш
     embed = discord.Embed(color=0xE10600)
     embed.set_image(url=f"attachment://{fn}")
@@ -163,7 +170,8 @@ async def take(i, pos):
         return await i.response.send_message("Набор закрыт.", ephemeral=True)
     g = groups(members(c["id"]))
     a, b = quotas(c["cnt"])
-    cap = {"drg": a, "les": b, "res": c["reserve"]}[pos]
+    cap = ({"all": c["cnt"], "res": c["reserve"]} if is_svalka(c)
+           else {"drg": a, "les": b, "res": c["reserve"]})[pos]
     mine = next((m for lst in g.values() for m in lst if m["user_id"] == i.user.id), None)
     if mine and mine["pos"] == pos:
         return await i.response.send_message(f"Ты уже в списке: {POS[pos]}.", ephemeral=True)
@@ -191,8 +199,15 @@ class CaptView(discord.ui.View):
             return
         a, b = quotas(c["cnt"])
         opened = c["status"] == "open"
-        self.btn_drg.label, self.btn_drg.disabled = f"ДРГ {len(g['drg'])}/{a}", not opened or len(g["drg"]) >= a
-        self.btn_les.label, self.btn_les.disabled = f"ЛЕС {len(g['les'])}/{b}", not opened or len(g["les"]) >= b
+        if is_svalka(c):
+            self.remove_item(self.btn_drg)
+            self.remove_item(self.btn_les)
+            self.btn_all.label = f"Состав {len(g['all'])}/{c['cnt']}"
+            self.btn_all.disabled = not opened or len(g["all"]) >= c["cnt"]
+        else:
+            self.remove_item(self.btn_all)
+            self.btn_drg.label, self.btn_drg.disabled = f"ДРГ {len(g['drg'])}/{a}", not opened or len(g["drg"]) >= a
+            self.btn_les.label, self.btn_les.disabled = f"ЛЕС {len(g['les'])}/{b}", not opened or len(g["les"]) >= b
         if c["reserve"]:
             self.btn_res.label = f"Запас {len(g['res'])}/{c['reserve']}"
             self.btn_res.disabled = not opened or len(g["res"]) >= c["reserve"]
@@ -207,6 +222,10 @@ class CaptView(discord.ui.View):
     @discord.ui.button(label="ЛЕС", style=discord.ButtonStyle.danger, custom_id="capt:les", row=0)
     async def btn_les(self, i: discord.Interaction, b):
         await take(i, "les")
+
+    @discord.ui.button(label="Состав", style=discord.ButtonStyle.success, custom_id="capt:all", row=0)
+    async def btn_all(self, i: discord.Interaction, b):
+        await take(i, "all")
 
     @discord.ui.button(label="Запас", style=discord.ButtonStyle.secondary, custom_id="capt:res", row=0)
     async def btn_res(self, i: discord.Interaction, b):
@@ -320,14 +339,20 @@ async def sostav(i: discord.Interaction, server: app_commands.Range[int, 1, 999]
         cur = db.execute(
             "INSERT INTO capts(channel_id,creator_id,server,time,start_ts,map,sj,hill,cnt,reserve,next_ping) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (TIME_CHANNEL_ID, i.user.id, server, t.strftime("%H:%M"), int(t.timestamp()), mp.value,
+            (i.channel.id, i.user.id, server, t.strftime("%H:%M"), int(t.timestamp()), mp.value,
              sj.value, hill.value, players, reserve, int(time.time()) + RECRUIT_EVERY))
-    target = bot.get_channel(TIME_CHANNEL_ID) or await bot.fetch_channel(TIME_CHANNEL_ID)
+    # Набор с панелью публикуется в канале вызова команды.
     embed, file, view = await build(capt_by_id(cur.lastrowid))
-    msg = await target.send(f"@everyone\n**{server} | {t:%H:%M}**", embed=embed, file=file, view=view, allowed_mentions=PING)
+    msg = await i.channel.send("@everyone", embed=embed, file=file, view=view, allowed_mentions=PING)
+    # В канале TIME — только одна текстовая строка, без embed, файлов и кнопок.
+    time_channel = bot.get_channel(TIME_CHANNEL_ID) or await bot.fetch_channel(TIME_CHANNEL_ID)
+    time_msg = await time_channel.send(f"{server} | {t:%H:%M}")
     with db:
         db.execute("UPDATE capts SET message_id=? WHERE id=?", (msg.id, cur.lastrowid))
-    await i.followup.send(f"Капт добавлен в <#{TIME_CHANNEL_ID}> на {t:%H:%M} МСК.", ephemeral=True)
+    await i.followup.send(
+        f"Набор создан в этом чате. В <#{TIME_CHANNEL_ID}> добавлена строка `{server} | {t:%H:%M}`.",
+        ephemeral=True
+    )
 
 
 # ───────────────────────── результаты и help-лист ─────────────────────────
@@ -527,7 +552,7 @@ async def repost(c, ch):
 
 async def process(c, now):
     ms, start = members(c["id"]), c["start_ts"]
-    # До начала капта работают напоминания и набор в канале #time.
+    # До начала капта напоминания и обновления набора идут в канале, где вызвали /состав.
     if c["status"] in ("open", "closed"):
         ch = bot.get_channel(c["channel_id"]) or await bot.fetch_channel(c["channel_id"])
         for k in range(c["reminded"], len(REMIND_AT)):
